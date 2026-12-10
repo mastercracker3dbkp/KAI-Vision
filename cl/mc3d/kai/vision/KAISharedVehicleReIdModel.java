@@ -1,0 +1,22 @@
+package cl.mc3d.kai.vision;
+
+import cl.mc3d.kai.*;
+import java.awt.image.BufferedImage;
+import java.nio.file.Path;
+import java.util.Map;
+
+/** Node-local shared Vehicle Re-ID model. */
+final class KAISharedVehicleReIdModel implements KAIVehicleReIdModel {
+    private final Path path; private final KAIModelKey key; private final KAIModelLease lease; private KAIVehicleReIdModel local; private KAILocalResourceServer server; private KAIModelRuntimeRegistry.Registration evictionRegistration; private volatile KAIModelResidency proxyOwner;
+    KAISharedVehicleReIdModel(Path path) throws Exception {this.path=path.toAbsolutePath().normalize();key=KAIModelKey.of("VEHICLE_REID",this.path);KAINodeRuntime runtime=KAINodeRuntime.start();KAIModelLease acquired=KAIModelResidencyManager.tryAcquire(key,runtime).orElse(null);KAIModelResidency observed=KAIModelResidencyManager.find(key).orElse(null);boolean owner=acquired!=null&&(observed==null||observed.ownedBy(runtime));if(owner){lease=acquired;KAIModelPlacementDecision d=KAIResourceManager.decidePlacement(key,0);lease.markPlacement(d);if(d.cpu())KAIResourceManager.ensureCpuRam(key,key.size());local=KAIVehicleReIdModelLoader.loadLocal(this.path);server=KAILocalResourceServer.start(lease,this::handleLocal);lease.markState(d.gpu()?KAIModelResidencyState.GPU_RESIDENT:KAIModelResidencyState.CPU_RESIDENT);evictionRegistration=KAIModelRuntimeRegistry.register(lease,this::evictOwnedRuntime);proxyOwner=null;}else{lease=null;local=null;server=null;proxyOwner=awaitOwner();}}
+    @Override public Path path(){return path;}
+    @Override public String summary(){return local!=null?local.summary():"nodeProxy owner="+proxyOwner.ownerInstanceId()+" state="+proxyOwner.state();}
+    @Override public Embedding embed(BufferedImage image){if(local!=null){try(KAIModelUse use=lease.beginTask()){return local.embed(image);}}KAILocalResourceResponse r=KAILocalResourceClient.invoke(refreshOwner(),KAILocalResourceRequest.of(key.id(),"vehicle.reid.embed",Map.of(),KAILocalPayloads.imagePng(image)));if(!r.success())throw new IllegalStateException("Delegated Vehicle Re-ID failed: "+r.error());return new Embedding(KAILocalPayloads.floats(r.payload()),Double.parseDouble(r.metadata().getOrDefault("preprocessMs","0")),Double.parseDouble(r.metadata().getOrDefault("inferenceMs","0")),r.metadata().getOrDefault("backend","NODE_LOCAL_PROXY"));}
+    @Override public int preferredBatchSize(){return local!=null?local.preferredBatchSize():1;}
+    @Override public RuntimeDiagnostics runtimeDiagnostics(){return local!=null?local.runtimeDiagnostics():RuntimeDiagnostics.unknown();}
+    private KAILocalResourceResponse handleLocal(KAILocalResourceRequest req){long t0=System.nanoTime();if(!"vehicle.reid.embed".equals(req.operation()))return KAILocalResourceResponse.error(req,"UNSUPPORTED_OPERATION",lease.runtime().instanceId(),lease.runtime().runtimeId(),System.nanoTime()-t0);Embedding e=local.embed(KAILocalPayloads.image(req.payload()));return KAILocalResourceResponse.ok(req,Map.of("preprocessMs",Double.toString(e.preprocessMs()),"inferenceMs",Double.toString(e.inferenceMs()),"backend",e.backend()),KAILocalPayloads.floats(e.vector()),lease.runtime().instanceId(),lease.runtime().runtimeId(),System.nanoTime()-t0);}
+    private KAIModelResidency refreshOwner(){KAIModelResidency r=KAIModelResidencyManager.find(key).orElse(null);if(r!=null)proxyOwner=r;if(proxyOwner==null)throw new IllegalStateException("Vehicle Re-ID owner unavailable");return proxyOwner;}
+    private KAIModelResidency awaitOwner(){long deadline=System.nanoTime()+Math.max(5000L,Long.getLong("kai.resource.owner.wait.ms",180000L))*1_000_000L;do{KAIModelResidency r=KAIModelResidencyManager.find(key).orElse(null);if(r!=null&&(r.state()==KAIModelResidencyState.CPU_RESIDENT||r.state()==KAIModelResidencyState.GPU_RESIDENT)&&r.hasLocalEndpoint()&&"KAI_LOCAL_IPC_V2".equals(r.localEndpointProtocol()))return r;try{Thread.sleep(100);}catch(InterruptedException e){Thread.currentThread().interrupt();break;}}while(System.nanoTime()<deadline);throw new IllegalStateException("Vehicle Re-ID owner did not become ready: "+key.id());}
+    private void evictOwnedRuntime(){if(server!=null)try{server.close();}catch(Exception ignored){}server=null;if(local!=null)try{local.close();}catch(Exception ignored){}local=null;}
+    @Override public void close(){if(evictionRegistration!=null)try{evictionRegistration.close();}catch(Exception ignored){}evictionRegistration=null;evictOwnedRuntime();if(lease!=null&&lease.isOpen())lease.close();}
+}
